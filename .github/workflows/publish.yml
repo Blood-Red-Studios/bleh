@@ -1,0 +1,177 @@
+# Publishes one release of bleh: builds the app at one commit (job "build"), then signs
+# the files and makes the release in this repo (job "publish").
+#
+# Job "build" runs in environment "source": it gets only the read token for the app's
+# code and never sees the signing key. Its logs are public, so the install and build
+# output go to files that are never printed or uploaded.
+# Job "publish" runs in environment "publish", which waits for the owner's approval.
+# It runs no app code and no npm package: only scripts/sign-files.mjs from this repo.
+# The signing key reaches that one step and nothing else.
+name: Publish bleh
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Full commit id of the app code to publish, 40 characters"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    environment: source
+    outputs:
+      manifest_sha256: ${{ steps.summary.outputs.manifest_sha256 }}
+      list_sha256: ${{ steps.summary.outputs.list_sha256 }}
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      # Hides the parts of the app repo's address in every later log line. Prints nothing.
+      - name: Hide the source address in the logs
+        shell: bash
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+        run: |
+          if [[ ! "$SOURCE_REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]]; then echo "The source address is not set up."; exit 1; fi
+          owner="${SOURCE_REPO%%/*}"
+          name="${SOURCE_REPO#*/}"
+          echo "::add-mask::$owner"
+          echo "::add-mask::$name"
+          echo "::add-mask::${owner,,}"
+          echo "::add-mask::${name,,}"
+      - name: Check the commit id
+        shell: bash
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then echo "The commit id must be 40 lowercase hex characters."; exit 1; fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_READ_TOKEN }}
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Use only a commit that is on main
+        shell: bash
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          if [[ "$(git rev-parse --verify --quiet "$COMMIT^{commit}")" != "$COMMIT" ]]; then echo "That id is not a commit."; exit 1; fi
+          if ! git merge-base --is-ancestor "$COMMIT" HEAD > /dev/null 2>&1; then echo "That commit is not on main."; exit 1; fi
+          git checkout --quiet --detach "$COMMIT"
+          if [[ "$(git rev-parse HEAD)" != "$COMMIT" ]]; then echo "That id is not a commit."; exit 1; fi
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - name: Install
+        shell: bash
+        run: |
+          npm ci > "$RUNNER_TEMP/install-output.txt" 2>&1 || { echo "The install failed."; exit 1; }
+      - name: Build
+        shell: bash
+        run: |
+          npm run make > "$RUNNER_TEMP/build-output.txt" 2>&1 || { echo "The build failed."; exit 1; }
+      - name: Make the unsigned release files
+        shell: bash
+        run: |
+          shopt -s nullglob
+          setups=(apps/desktop/out/make/squirrel.windows/x64/*Setup.exe)
+          if [ "${#setups[@]}" -ne 1 ]; then echo "Expected one Setup exe."; exit 1; fi
+          node scripts/sign-update.mjs --unsigned "${setups[0]}" unsigned
+          node scripts/pack-modules.mjs --unsigned modules unsigned
+      - name: Summary
+        id: summary
+        shell: bash
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { createHash } from "node:crypto";
+          import { appendFileSync, readFileSync } from "node:fs";
+          const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+          try {
+            const manifestBytes = readFileSync("unsigned/bleh-update.json");
+            const listBytes = readFileSync("unsigned/modules.json");
+            const manifestHash = hash(manifestBytes);
+            const listHash = hash(listBytes);
+            const manifest = JSON.parse(manifestBytes.toString("utf8"));
+            const list = JSON.parse(listBytes.toString("utf8"));
+            const lines = [
+              "Version: " + manifest.version,
+              "Commit: " + process.env.COMMIT,
+              "Setup exe SHA-256: " + manifest.sha256,
+              "Manifest SHA-256: " + manifestHash,
+              "Module list SHA-256: " + listHash,
+            ];
+            for (const entry of list.modules) {
+              lines.push("Module " + entry.id + (entry.comingSoon ? ": coming soon" : " " + entry.version + ": " + entry.sha256));
+            }
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n\n") + "\n");
+            appendFileSync(process.env.GITHUB_OUTPUT, "manifest_sha256=" + manifestHash + "\n" + "list_sha256=" + listHash + "\n");
+          } catch {
+            console.error("The build summary could not be written.");
+            process.exitCode = 1;
+          }
+          NODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bleh-unsigned
+          path: unsigned
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: publish
+    permissions:
+      contents: write
+      actions: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - name: Get the unsigned files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name bleh-unsigned --dir unsigned
+      - name: Check and sign the files
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+          LIST_SHA256: ${{ needs.build.outputs.list_sha256 }}
+        run: node scripts/sign-files.mjs unsigned "$MANIFEST_SHA256" "$LIST_SHA256"
+      # A version that is already published fails here instead of being replaced.
+      - name: Make the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(node -p "require('./unsigned/bleh-update.json').version")"
+          if [[ ! "$version" =~ ^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]]; then echo "The version is not digits and dots."; exit 1; fi
+          gh release create "v$version" --repo "$GITHUB_REPOSITORY" --title "bleh $version" --notes "bleh $version" unsigned/*
+      - name: Published summary
+        env:
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+          LIST_SHA256: ${{ needs.build.outputs.list_sha256 }}
+        run: |
+          version="$(node -p "require('./unsigned/bleh-update.json').version")"
+          {
+            echo "Published version $version"
+            echo ""
+            echo "Manifest SHA-256: $MANIFEST_SHA256"
+            echo ""
+            echo "Module list SHA-256: $LIST_SHA256"
+          } >> "$GITHUB_STEP_SUMMARY"
